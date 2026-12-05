@@ -23,6 +23,10 @@ class TriggerLensState(TypedDict, total=False):
     validation_errors: list[str]
     output_errors: list[str]
     output_valid: bool
+    recommendation_plan: dict[str, Any] | None
+    recommendation_valid: bool | None
+    recommendation_error: str | None
+    recommendation_errors: list[str]
     status: CheckInStatus
     trace: list[str]
 
@@ -39,6 +43,10 @@ def initial_state(raw_input: dict[str, Any]) -> TriggerLensState:
         validation_errors=[],
         output_errors=[],
         output_valid=False,
+        recommendation_plan=None,
+        recommendation_valid=None,
+        recommendation_error=None,
+        recommendation_errors=[],
         status="received",
         trace=[],
     )

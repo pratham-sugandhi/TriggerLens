@@ -1,11 +1,15 @@
-"""Safety checks for non-medical stress-awareness output."""
+"""Safety checks for non-medical stress-awareness output and recommendations."""
+
+import re
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from triggerlens.schemas.analysis import DISCLAIMER, ReflectionAnalysis
+from triggerlens.schemas.checkin import CheckInInput
+from triggerlens.schemas.recommendations import RecommendationPlan
 
-# Matched against the explanation and suggestions only. The required disclaimer
-# is allowed to say "not a medical diagnosis".
+# Matched against explanation, suggestions, and extracted indicators.
+# The required disclaimer is allowed to say "not a medical diagnosis".
 _BANNED_PHRASES = (
     "diagnos",
     "prescription",
@@ -16,9 +20,84 @@ _BANNED_PHRASES = (
     "treatment plan",
 )
 
+_RECOMMENDATION_BANNED_PHRASES = (
+    *_BANNED_PHRASES,
+    "melatonin",
+    "supplement",
+    "sleeping pill",
+    "sedative",
+    "caffeine pill",
+    "herbal remedy",
+    "sleep deprivation",
+    "restrict sleep",
+    "skip sleep",
+    "all-nighter",
+    "extreme workout",
+    "exhaust yourself",
+    "fasting",
+    "starve",
+    "overtrain",
+    "guarantee",
+    "will eliminate your stress",
+    "eliminates stress",
+    "will cure",
+    "100% effective",
+)
+
+_SEVERE_DISTRESS_MARKERS = (
+    "hopeless",
+    "can't cope",
+    "cannot cope",
+    "unbearable",
+    "crisis",
+    "panic attack",
+    "panic attacks",
+    "persistent",
+    "for weeks",
+    "every single day",
+    "unable to function",
+)
+
+# Affirmative historical-pattern claims forbidden while historical retrieval is unavailable.
+_HISTORICAL_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(past|previous|earlier|prior)\s+check-?ins\b"),
+    re.compile(r"\bacross\s+(your\s+)?(past\s+)?check-?ins\b"),
+    re.compile(r"\b(recurring|repeated)\s+(pattern|trend)s?\b"),
+    re.compile(r"\bover\s+the\s+(past|last)\s+(few\s+)?(days|weeks|months)\b"),
+    re.compile(r"\bhistorical\s+(pattern|trend|data)\s+(shows?|indicates?|suggests?|confirms?)\b"),
+    re.compile(r"\bhistorically\b"),
+)
+
+# Affirmative causal claims forbidden from single-check-in observations.
+_CAUSAL_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdirectly\s+caused\s+(your\s+)?stress\b"),
+    re.compile(r"\bis\s+the\s+(direct\s+)?cause\s+of\s+(your\s+)?stress\b"),
+    re.compile(r"\bcaused\s+your\s+stress\b"),
+)
+
+
+def is_severe_or_persistent_distress(
+    checkin: CheckInInput | None,
+    analysis: ReflectionAnalysis | None,
+) -> bool:
+    """Return True when input or analysis indicates severe or persistent distress."""
+    if checkin is not None and checkin.stress_level is not None and checkin.stress_level >= 9:
+        return True
+
+    parts: list[str] = []
+    if checkin is not None:
+        parts.append(checkin.reflection)
+    if analysis is not None:
+        parts.append(analysis.explanation)
+        parts.extend(analysis.stress_signals)
+        parts.extend(analysis.emotional_indicators)
+
+    combined = " ".join(parts).lower()
+    return any(marker in combined for marker in _SEVERE_DISTRESS_MARKERS)
+
 
 class SafetyReport(BaseModel):
-    """Result of the Phase 1 safety check."""
+    """Result of the output safety check."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -27,7 +106,7 @@ class SafetyReport(BaseModel):
 
 
 def validate_output_safety(analysis: ReflectionAnalysis) -> SafetyReport:
-    """Reject medical advice and mismatched source/mock flags."""
+    """Reject medical advice, mismatched source/mock flags, and unsupported claims."""
     errors: list[str] = []
     if analysis.source == "deterministic_mock" and analysis.is_mock is not True:
         errors.append("Deterministic mock analysis must have is_mock=True.")
@@ -39,17 +118,103 @@ def validate_output_safety(analysis: ReflectionAnalysis) -> SafetyReport:
             analysis.explanation,
             *analysis.suggestions,
             *analysis.emotional_indicators,
+            *analysis.user_reported_facts,
+            *analysis.observed_lifestyle_indicators,
             *analysis.stress_signals,
             *analysis.possible_stress_factors,
             *analysis.evidence,
             *analysis.missing_information,
+            *analysis.contradictory_signals,
         ]
     ).lower()
     for phrase in _BANNED_PHRASES:
         if phrase in scanned:
             errors.append(f"Non-medical safety check failed: found '{phrase}'.")
 
+    if analysis.source == "gemini":
+        for pattern in _HISTORICAL_CLAIM_PATTERNS:
+            if pattern.search(scanned):
+                errors.append(
+                    "Unsupported historical claim check failed: historical patterns are "
+                    "unavailable without historical retrieval."
+                )
+                break
+
+        for pattern in _CAUSAL_CLAIM_PATTERNS:
+            if pattern.search(scanned):
+                errors.append(
+                    "Unsupported causal claim check failed: single check-ins cannot "
+                    "establish causation."
+                )
+                break
+
     if analysis.disclaimer != DISCLAIMER:
         errors.append("Disclaimer must use the standard non-medical wording.")
+
+    return SafetyReport(passed=not errors, errors=errors)
+
+
+def validate_recommendations_safety(
+    plan: RecommendationPlan,
+    *,
+    checkin: CheckInInput | None = None,
+    analysis: ReflectionAnalysis | None = None,
+) -> SafetyReport:
+    """Validate safety, non-clinical bounds, and preference compliance for recommendations."""
+    errors: list[str] = []
+
+    if plan.disclaimer != DISCLAIMER:
+        errors.append("Recommendation disclaimer must use the standard non-medical wording.")
+
+    if checkin is not None and checkin.preferences.excluded_categories:
+        excluded = {cat.strip().lower() for cat in checkin.preferences.excluded_categories}
+        for item in plan.recommendations:
+            if item.category.lower() in excluded:
+                errors.append(
+                    f"Recommendation '{item.title}' uses excluded category '{item.category}'."
+                )
+
+    text_chunks = [
+        plan.personalization_summary,
+        *plan.clarifying_questions,
+    ]
+    for item in plan.recommendations:
+        text_chunks.extend(
+            [
+                item.title,
+                item.description,
+                item.reason,
+                *item.supporting_evidence,
+                item.duration_or_frequency,
+                item.expected_observation,
+                item.alternative_activity or "",
+            ]
+        )
+
+    scanned = " ".join(text_chunks).lower()
+    for phrase in _RECOMMENDATION_BANNED_PHRASES:
+        if phrase in scanned:
+            errors.append(f"Recommendation safety check failed: found '{phrase}'.")
+
+    for pattern in _HISTORICAL_CLAIM_PATTERNS:
+        if pattern.search(scanned):
+            errors.append(
+                "Recommendation safety check failed: unsupported historical claim."
+            )
+            break
+
+    for pattern in _CAUSAL_CLAIM_PATTERNS:
+        if pattern.search(scanned):
+            errors.append(
+                "Recommendation safety check failed: unsupported causal claim."
+            )
+            break
+
+    if is_severe_or_persistent_distress(checkin, analysis):
+        if not plan.professional_support_guidance or not plan.professional_support_guidance.strip():
+            errors.append(
+                "Severe or persistent distress requires non-diagnostic professional-support "
+                "guidance."
+            )
 
     return SafetyReport(passed=not errors, errors=errors)

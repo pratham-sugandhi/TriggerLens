@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from triggerlens.schemas.analysis import AnalysisSource, ReflectionAnalysis
+from triggerlens.schemas.recommendations import RecommendationPlan
 
 CheckInStatus = Literal[
     "received",
@@ -13,6 +14,8 @@ CheckInStatus = Literal[
     "analyzed",
     "analysis_failed",
     "invalid_output",
+    "recommendation_failed",
+    "invalid_recommendations",
     "complete",
 ]
 
@@ -33,6 +36,9 @@ class RunRecord(BaseModel):
     analysis_source: AnalysisSource | None = None
     fallback_used: bool = False
     analysis_error: str | None = None
+    recommendation_valid: bool | None = None
+    recommendation_error: str | None = None
+    recommendation_count: int = Field(default=0, ge=0)
     error_count: int = Field(ge=0)
 
 
@@ -49,6 +55,10 @@ class OrchestratorResult(BaseModel):
     analysis_source: AnalysisSource | None = None
     fallback_used: bool = False
     analysis: ReflectionAnalysis | None = None
+    recommendation_valid: bool | None = None
+    recommendation_error: str | None = None
+    recommendation_errors: list[str] = Field(default_factory=list)
+    recommendation_plan: RecommendationPlan | None = None
     trace: list[str] = Field(default_factory=list)
     stored: bool
     run_record: RunRecord

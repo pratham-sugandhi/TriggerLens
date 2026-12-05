@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     app_env: str = "local"
     log_level: str = "INFO"
     llm_provider: str | None = None
+    enable_recommendations: bool = False
     allow_mock_fallback: bool = False
     gemini_api_key: str | None = Field(default=None, repr=False)
     gemini_model: str = DEFAULT_GEMINI_MODEL

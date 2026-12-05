@@ -6,6 +6,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 DISCLAIMER = "This is a stress-awareness reflection, not a medical diagnosis or treatment."
 AnalysisSource = Literal["deterministic_mock", "gemini"]
+ConfidenceLevel = Literal["insufficient", "limited", "moderate"]
+ObservationScope = Literal[
+    "single_observation",
+    "multiple_observations_in_checkin",
+    "historical_pattern",
+]
+CheckInObservationScope = Literal[
+    "single_observation",
+    "multiple_observations_in_checkin",
+]
+HISTORICAL_PATTERN_UNAVAILABLE_NOTE = (
+    "Historical pattern claims are unavailable until real historical data retrieval is implemented."
+)
 
 
 def _clean_string_items(values: list[str]) -> list[str]:
@@ -25,18 +38,24 @@ class GeminiReflectionOutput(BaseModel):
 
     emotional_indicators: list[str]
     reported_stress_indicators: list[str]
+    user_reported_facts: list[str] = Field(default_factory=list)
+    observed_lifestyle_indicators: list[str] = Field(default_factory=list)
     possible_stress_factors: list[str]
     evidence: list[str]
     missing_information: list[str]
+    contradictory_signals: list[str] = Field(default_factory=list)
     insufficient_evidence: bool
     explanation: str = Field(min_length=1)
 
     @field_validator(
         "emotional_indicators",
         "reported_stress_indicators",
+        "user_reported_facts",
+        "observed_lifestyle_indicators",
         "possible_stress_factors",
         "evidence",
         "missing_information",
+        "contradictory_signals",
     )
     @classmethod
     def validate_string_lists(cls, values: list[str]) -> list[str]:
@@ -59,10 +78,18 @@ class ReflectionAnalysis(BaseModel):
     stress_signals: list[str] = Field(min_length=1)
     themes: list[str] = Field(min_length=1)
     emotional_indicators: list[str] = Field(default_factory=list)
+    user_reported_facts: list[str] = Field(default_factory=list)
+    observed_lifestyle_indicators: list[str] = Field(default_factory=list)
     possible_stress_factors: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     missing_information: list[str] = Field(default_factory=list)
+    contradictory_signals: list[str] = Field(default_factory=list)
     insufficient_evidence: bool = False
+    confidence: ConfidenceLevel = "limited"
+    confidence_rationale: str | None = None
+    observation_scope: CheckInObservationScope = "single_observation"
+    historical_pattern_available: Literal[False] = False
+    historical_pattern_note: str = HISTORICAL_PATTERN_UNAVAILABLE_NOTE
     explanation: str = Field(min_length=1)
     suggestions: list[str] = Field(default_factory=list)
     safety_notes: list[str] = Field(min_length=1)

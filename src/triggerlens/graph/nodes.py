@@ -15,12 +15,19 @@ from pydantic import ValidationError
 
 from triggerlens.config.settings import Settings, get_settings
 from triggerlens.graph.state import TriggerLensState, append_trace
-from triggerlens.safety.validation import validate_output_safety
+from triggerlens.safety.validation import (
+    validate_output_safety,
+    validate_recommendations_safety,
+)
 from triggerlens.schemas.analysis import ReflectionAnalysis
 from triggerlens.schemas.checkin import CheckInInput
 from triggerlens.schemas.errors import format_validation_errors
 from triggerlens.services.gemini_client import GeminiClient, GeminiClientError
 from triggerlens.services.gemini_reflection_analysis import analyze_reflection_with_gemini
+from triggerlens.services.recommendation_engine import (
+    generate_mock_recommendations,
+    generate_recommendations,
+)
 from triggerlens.services.reflection_analysis import analyze_reflection
 
 logger = logging.getLogger(__name__)
@@ -164,3 +171,72 @@ def output_validation(state: TriggerLensState) -> dict[str, Any]:
         "status": "complete",
         "trace": trace,
     }
+
+
+def recommendation_generation(
+    state: TriggerLensState,
+    *,
+    settings: Settings | None = None,
+    gemini_client: GeminiClient | None = None,
+) -> dict[str, Any]:
+    """Generate and safety-validate personalized activity recommendations."""
+    trace = append_trace(state, "recommendation_generation")
+    checkin = CheckInInput.model_validate(state["validated_input"])
+    analysis = ReflectionAnalysis.model_validate(state["analysis"])
+    resolved_settings = settings if settings is not None else get_settings()
+    provider = (resolved_settings.llm_provider or "").strip().lower()
+    use_gemini = gemini_client is not None or provider == "gemini"
+
+    try:
+        if use_gemini:
+            plan = generate_recommendations(
+                checkin,
+                analysis,
+                client=gemini_client,
+                settings=resolved_settings,
+            )
+        else:
+            plan = generate_mock_recommendations(checkin, analysis)
+    except GeminiClientError as exc:
+        logger.warning("Gemini recommendation generation failed (%s)", type(exc).__name__)
+        return {
+            "recommendation_plan": None,
+            "recommendation_valid": False,
+            "recommendation_error": str(exc),
+            "recommendation_errors": [],
+            "status": "recommendation_failed",
+            "trace": trace,
+        }
+
+    safety = validate_recommendations_safety(plan, checkin=checkin, analysis=analysis)
+    if not safety.passed:
+        return {
+            "recommendation_plan": None,
+            "recommendation_valid": False,
+            "recommendation_error": None,
+            "recommendation_errors": safety.errors,
+            "status": "invalid_recommendations",
+            "trace": trace,
+        }
+
+    return {
+        "recommendation_plan": plan.model_dump(),
+        "recommendation_valid": True,
+        "recommendation_error": None,
+        "recommendation_errors": [],
+        "status": "complete",
+        "trace": trace,
+    }
+
+
+def make_recommendation_node(
+    *,
+    settings: Settings | None = None,
+    gemini_client: GeminiClient | None = None,
+) -> Callable[[TriggerLensState], dict[str, Any]]:
+    """Build a recommendation-generation graph node bound to settings/client."""
+
+    def _node(state: TriggerLensState) -> dict[str, Any]:
+        return recommendation_generation(state, settings=settings, gemini_client=gemini_client)
+
+    return _node

@@ -6,6 +6,7 @@ orchestrator has a real persistence boundary that later phases can replace.
 
 from triggerlens.schemas.analysis import ReflectionAnalysis
 from triggerlens.schemas.checkin import CheckInInput
+from triggerlens.schemas.recommendations import RecommendationPlan
 from triggerlens.schemas.storage import StoredCheckIn
 
 
@@ -15,9 +16,18 @@ class InMemoryCheckInStore:
     def __init__(self) -> None:
         self._items: list[StoredCheckIn] = []
 
-    def save(self, checkin: CheckInInput, analysis: ReflectionAnalysis) -> StoredCheckIn:
+    def save(
+        self,
+        checkin: CheckInInput,
+        analysis: ReflectionAnalysis,
+        recommendation_plan: RecommendationPlan | None = None,
+    ) -> StoredCheckIn:
         """Append one completed check-in and return the stored record."""
-        record = StoredCheckIn(checkin=checkin, analysis=analysis)
+        record = StoredCheckIn(
+            checkin=checkin,
+            analysis=analysis,
+            recommendation_plan=recommendation_plan,
+        )
         self._items.append(record)
         return record
 
