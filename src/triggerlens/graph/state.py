@@ -1,7 +1,8 @@
-"""Typed state carried through the Phase 1 LangGraph workflow."""
+"""Typed state carried through the TriggerLens LangGraph workflow."""
 
 from typing import Any, TypedDict
 
+from triggerlens.schemas.analysis import AnalysisSource
 from triggerlens.schemas.results import CheckInStatus
 
 
@@ -16,6 +17,9 @@ class TriggerLensState(TypedDict, total=False):
     raw_input: dict[str, Any]
     validated_input: dict[str, Any] | None
     analysis: dict[str, Any] | None
+    analysis_source: AnalysisSource | None
+    fallback_used: bool
+    analysis_error: str | None
     validation_errors: list[str]
     output_errors: list[str]
     output_valid: bool
@@ -29,6 +33,9 @@ def initial_state(raw_input: dict[str, Any]) -> TriggerLensState:
         raw_input=raw_input,
         validated_input=None,
         analysis=None,
+        analysis_source=None,
+        fallback_used=False,
+        analysis_error=None,
         validation_errors=[],
         output_errors=[],
         output_valid=False,

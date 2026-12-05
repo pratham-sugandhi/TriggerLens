@@ -1,27 +1,40 @@
 """TriggerLens orchestrator.
 
-The orchestrator is the single entry point for a check-in. It runs the Phase 1
-graph, stores a completed result in memory, and returns a structured run record.
-It does not call historical memory or pattern analysis; those boundaries are
-stubs until a later phase.
+The orchestrator is the single entry point for a check-in. It runs the
+LangGraph workflow, stores a completed result in memory, and returns a
+structured run record. It does not call historical memory or pattern analysis;
+those boundaries remain stubs until a later phase.
 """
 
 from typing import Any
 
+from triggerlens.config.settings import Settings
 from triggerlens.graph.state import initial_state
 from triggerlens.graph.workflow import build_checkin_graph
 from triggerlens.schemas.analysis import ReflectionAnalysis
 from triggerlens.schemas.checkin import CheckInInput
 from triggerlens.schemas.results import OrchestratorResult
+from triggerlens.services.gemini_client import GeminiClient
 from triggerlens.services.observability import build_run_record
 from triggerlens.tools.checkin_storage import InMemoryCheckInStore
 
 
 class TriggerLensOrchestrator:
-    """Run one stress-awareness check-in through the Phase 1 workflow."""
+    """Run one stress-awareness check-in through the TriggerLens workflow."""
 
-    def __init__(self, graph=None, store: InMemoryCheckInStore | None = None) -> None:
-        self.graph = graph if graph is not None else build_checkin_graph()
+    def __init__(
+        self,
+        graph=None,
+        store: InMemoryCheckInStore | None = None,
+        *,
+        settings: Settings | None = None,
+        gemini_client: GeminiClient | None = None,
+    ) -> None:
+        self.graph = (
+            graph
+            if graph is not None
+            else build_checkin_graph(settings=settings, gemini_client=gemini_client)
+        )
         self.store = store if store is not None else InMemoryCheckInStore()
 
     def run(self, raw_input: dict[str, Any]) -> OrchestratorResult:
@@ -35,13 +48,17 @@ class TriggerLensOrchestrator:
             self.store.save(checkin, analysis)
             stored = True
 
+        run_record = build_run_record(final_state)
         return OrchestratorResult(
             status=final_state.get("status", "received"),
             output_valid=bool(final_state.get("output_valid")),
             validation_errors=list(final_state.get("validation_errors") or []),
             output_errors=list(final_state.get("output_errors") or []),
+            analysis_error=run_record.analysis_error,
+            analysis_source=run_record.analysis_source,
+            fallback_used=run_record.fallback_used,
             analysis=analysis,
             trace=list(final_state.get("trace") or []),
             stored=stored,
-            run_record=build_run_record(final_state),
+            run_record=run_record,
         )

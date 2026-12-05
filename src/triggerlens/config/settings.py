@@ -1,11 +1,15 @@
 """Environment-backed settings.
 
-Phase 1 reads local runtime options only. No model provider is configured.
+Loads local runtime options and optional provider settings from the environment
+and a local `.env` file.
 """
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 
 class Settings(BaseSettings):
@@ -19,8 +23,11 @@ class Settings(BaseSettings):
 
     app_env: str = "local"
     log_level: str = "INFO"
-    # Intentionally empty until a provider is chosen in a later phase.
     llm_provider: str | None = None
+    allow_mock_fallback: bool = False
+    gemini_api_key: str | None = Field(default=None, repr=False)
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_timeout_seconds: float = Field(default=30.0, gt=0)
 
 
 @lru_cache(maxsize=1)

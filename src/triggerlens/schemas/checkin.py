@@ -23,11 +23,12 @@ class LifestyleContext(BaseModel):
 
 
 class CheckInInput(BaseModel):
-    """A single user check-in accepted by the Phase 1 graph."""
+    """A single user check-in accepted by the TriggerLens graph."""
 
     model_config = ConfigDict(extra="forbid")
 
     reflection: str = Field(min_length=1, max_length=REFLECTION_MAX_LENGTH)
+    stress_level: int | None = Field(default=None, ge=1, le=10)
     lifestyle: LifestyleContext = Field(default_factory=LifestyleContext)
 
     @field_validator("reflection")

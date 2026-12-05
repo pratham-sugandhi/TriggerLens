@@ -27,16 +27,24 @@ class SafetyReport(BaseModel):
 
 
 def validate_output_safety(analysis: ReflectionAnalysis) -> SafetyReport:
-    """Reject medical advice and any output that is not the Phase 1 mock.
-
-    Phase 1 fixes `source` to `deterministic_mock` on the schema, so the mock
-    check is a second guard for callers that build the model in code.
-    """
+    """Reject medical advice and mismatched source/mock flags."""
     errors: list[str] = []
-    if analysis.source != "deterministic_mock" or analysis.is_mock is not True:
-        errors.append("Phase 1 analysis must be marked as a deterministic mock.")
+    if analysis.source == "deterministic_mock" and analysis.is_mock is not True:
+        errors.append("Deterministic mock analysis must have is_mock=True.")
+    elif analysis.source == "gemini" and analysis.is_mock is not False:
+        errors.append("Gemini analysis must have is_mock=False.")
 
-    scanned = " ".join([analysis.explanation, *analysis.suggestions]).lower()
+    scanned = " ".join(
+        [
+            analysis.explanation,
+            *analysis.suggestions,
+            *analysis.emotional_indicators,
+            *analysis.stress_signals,
+            *analysis.possible_stress_factors,
+            *analysis.evidence,
+            *analysis.missing_information,
+        ]
+    ).lower()
     for phrase in _BANNED_PHRASES:
         if phrase in scanned:
             errors.append(f"Non-medical safety check failed: found '{phrase}'.")

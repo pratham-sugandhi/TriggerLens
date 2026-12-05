@@ -1,21 +1,29 @@
-"""Nodes for the Phase 1 check-in graph.
+"""Nodes for the TriggerLens check-in graph.
 
 START -> input_validation -> reflection_analysis -> output_validation -> END
 
-Invalid input stops after input validation. Reflection analysis is a
-deterministic mock, not a language-model call.
+Invalid input stops after input validation. Reflection analysis uses Gemini
+when configured (`LLM_PROVIDER=gemini` or injected client) and preserves the
+deterministic mock for mock mode or explicit fallback.
 """
 
+import logging
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
 
+from triggerlens.config.settings import Settings, get_settings
 from triggerlens.graph.state import TriggerLensState, append_trace
 from triggerlens.safety.validation import validate_output_safety
 from triggerlens.schemas.analysis import ReflectionAnalysis
 from triggerlens.schemas.checkin import CheckInInput
 from triggerlens.schemas.errors import format_validation_errors
+from triggerlens.services.gemini_client import GeminiClient, GeminiClientError
+from triggerlens.services.gemini_reflection_analysis import analyze_reflection_with_gemini
 from triggerlens.services.reflection_analysis import analyze_reflection
+
+logger = logging.getLogger(__name__)
 
 
 def input_validation(state: TriggerLensState) -> dict[str, Any]:
@@ -38,16 +46,93 @@ def input_validation(state: TriggerLensState) -> dict[str, Any]:
     }
 
 
-def reflection_analysis(state: TriggerLensState) -> dict[str, Any]:
-    """Run the deterministic mock analyzer on a validated check-in."""
+def reflection_analysis(
+    state: TriggerLensState,
+    *,
+    settings: Settings | None = None,
+    gemini_client: GeminiClient | None = None,
+) -> dict[str, Any]:
+    """Run Gemini or deterministic mock reflection analysis on a validated check-in."""
     trace = append_trace(state, "reflection_analysis")
     checkin = CheckInInput.model_validate(state["validated_input"])
-    analysis = analyze_reflection(checkin)
-    return {
-        "analysis": analysis.model_dump(),
-        "status": "analyzed",
-        "trace": trace,
-    }
+    resolved_settings = settings if settings is not None else get_settings()
+    provider = (resolved_settings.llm_provider or "").strip().lower()
+    use_gemini = gemini_client is not None or provider == "gemini"
+
+    if not use_gemini:
+        if provider not in {"", "mock", "deterministic_mock"}:
+            return {
+                "analysis": None,
+                "analysis_source": None,
+                "fallback_used": False,
+                "analysis_error": f"Unsupported LLM_PROVIDER: {resolved_settings.llm_provider}",
+                "output_valid": False,
+                "status": "analysis_failed",
+                "trace": trace,
+            }
+        analysis = analyze_reflection(checkin)
+        return {
+            "analysis": analysis.model_dump(),
+            "analysis_source": "deterministic_mock",
+            "fallback_used": False,
+            "analysis_error": None,
+            "status": "analyzed",
+            "trace": trace,
+        }
+
+    try:
+        analysis = analyze_reflection_with_gemini(
+            checkin,
+            client=gemini_client,
+            settings=resolved_settings,
+        )
+        return {
+            "analysis": analysis.model_dump(),
+            "analysis_source": "gemini",
+            "fallback_used": False,
+            "analysis_error": None,
+            "status": "analyzed",
+            "trace": trace,
+        }
+    except GeminiClientError as exc:
+        error_message = str(exc)
+        logger.warning(
+            "Gemini reflection analysis failed (%s); allow_mock_fallback=%s",
+            type(exc).__name__,
+            resolved_settings.allow_mock_fallback,
+        )
+        if resolved_settings.allow_mock_fallback:
+            fallback_analysis = analyze_reflection(checkin)
+            return {
+                "analysis": fallback_analysis.model_dump(),
+                "analysis_source": "deterministic_mock",
+                "fallback_used": True,
+                "analysis_error": error_message,
+                "status": "analyzed",
+                "trace": trace,
+            }
+        return {
+            "analysis": None,
+            "analysis_source": "gemini",
+            "fallback_used": False,
+            "analysis_error": error_message,
+            "output_valid": False,
+            "status": "analysis_failed",
+            "trace": trace,
+        }
+
+
+def make_reflection_analysis_node(
+    *,
+    settings: Settings | None = None,
+    gemini_client: GeminiClient | None = None,
+) -> Callable[[TriggerLensState], dict[str, Any]]:
+    """Build a reflection-analysis graph node bound to optional settings/client."""
+
+    def _node(state: TriggerLensState) -> dict[str, Any]:
+        return reflection_analysis(state, settings=settings, gemini_client=gemini_client)
+
+    return _node
 
 
 def output_validation(state: TriggerLensState) -> dict[str, Any]:

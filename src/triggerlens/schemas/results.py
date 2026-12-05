@@ -1,16 +1,17 @@
-"""Public result types for a Phase 1 check-in run."""
+"""Public result types for a TriggerLens check-in run."""
 
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from triggerlens.schemas.analysis import ReflectionAnalysis
+from triggerlens.schemas.analysis import AnalysisSource, ReflectionAnalysis
 
 CheckInStatus = Literal[
     "received",
     "invalid_input",
     "validated",
     "analyzed",
+    "analysis_failed",
     "invalid_output",
     "complete",
 ]
@@ -29,6 +30,9 @@ class RunRecord(BaseModel):
     output_valid: bool
     node_trace: list[str] = Field(default_factory=list)
     used_mock_analysis: bool
+    analysis_source: AnalysisSource | None = None
+    fallback_used: bool = False
+    analysis_error: str | None = None
     error_count: int = Field(ge=0)
 
 
@@ -41,6 +45,9 @@ class OrchestratorResult(BaseModel):
     output_valid: bool
     validation_errors: list[str] = Field(default_factory=list)
     output_errors: list[str] = Field(default_factory=list)
+    analysis_error: str | None = None
+    analysis_source: AnalysisSource | None = None
+    fallback_used: bool = False
     analysis: ReflectionAnalysis | None = None
     trace: list[str] = Field(default_factory=list)
     stored: bool
