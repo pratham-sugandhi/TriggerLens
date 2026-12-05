@@ -1,0 +1,26 @@
+"""In-memory check-in storage.
+
+PostgreSQL is intentionally not connected in Phase 1. The store exists so the
+orchestrator has a real persistence boundary that later phases can replace.
+"""
+
+from triggerlens.schemas.analysis import ReflectionAnalysis
+from triggerlens.schemas.checkin import CheckInInput
+from triggerlens.schemas.storage import StoredCheckIn
+
+
+class InMemoryCheckInStore:
+    """Process-local list of completed check-ins."""
+
+    def __init__(self) -> None:
+        self._items: list[StoredCheckIn] = []
+
+    def save(self, checkin: CheckInInput, analysis: ReflectionAnalysis) -> StoredCheckIn:
+        """Append one completed check-in and return the stored record."""
+        record = StoredCheckIn(checkin=checkin, analysis=analysis)
+        self._items.append(record)
+        return record
+
+    def list_all(self) -> list[StoredCheckIn]:
+        """Return a copy of the stored records in insertion order."""
+        return list(self._items)
