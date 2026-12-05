@@ -184,6 +184,7 @@ def test_personalized_recommendations_integrate_into_workflow_and_preserve_analy
         "reflection_analysis",
         "output_validation",
         "recommendation_generation",
+        "final_safety_validation",
     ]
     assert result.analysis is not None
     assert result.analysis.source == "gemini"

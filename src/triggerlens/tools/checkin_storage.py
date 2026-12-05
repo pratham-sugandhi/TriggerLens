@@ -21,9 +21,17 @@ class InMemoryCheckInStore:
         checkin: CheckInInput,
         analysis: ReflectionAnalysis,
         recommendation_plan: RecommendationPlan | None = None,
+        *,
+        run_id: str | None = None,
     ) -> StoredCheckIn:
-        """Append one completed check-in and return the stored record."""
+        """Append one completed check-in idempotently by `run_id` and return it."""
+        if run_id is not None:
+            for existing in self._items:
+                if existing.run_id == run_id:
+                    return existing
+
         record = StoredCheckIn(
+            run_id=run_id,
             checkin=checkin,
             analysis=analysis,
             recommendation_plan=recommendation_plan,

@@ -1,141 +1,87 @@
-# TriggerLens architecture
+# TriggerLens Architecture
 
-TriggerLens Phase 1 is a single LangGraph workflow behind one orchestrator. It turns a daily reflection and optional lifestyle context into a structured, non-medical stress-awareness note.
+TriggerLens is a single-agent LangGraph application orchestrated by `TriggerLensOrchestrator`. It validates a single daily check-in, analyzes stress indicators and tentative lifestyle factors, checks non-medical safety and evidence rules, optionally generates personalized low-risk activity recommendations, and validates the final output before storing the run in memory.
 
-The product does not diagnose or treat. Phase 1 also does not call a language model. The analysis node is a deterministic mock so the contracts, safety checks, and tests exist before a provider is selected.
-
-## Information flow
-
-```text
-check-in payload
-    -> TriggerLens Orchestrator
-        -> Input Validation
-            invalid -> END
-            valid   -> Reflection Analysis (deterministic mock)
-                        -> Output Validation
-                            schema + safety failure -> END
-                            success -> in-memory Check-in Storage
-    -> Run record
-```
-
-Historical memory retrieval and pattern analysis are not on this path. They exist as stubs that report themselves as unimplemented. Recommendation text is produced inside the mock analysis step. There is no second agent.
+## End-to-End Workflow (Phase 2.5)
 
 ```mermaid
 flowchart TD
   payload[Check-in payload]
-  orchestrator[TriggerLens Orchestrator]
-  inputNode[Input Validation]
-  analysisNode[Reflection Analysis mock]
-  outputNode[Output Validation and Safety]
-  store[In-memory Check-in Storage]
-  record[Run record]
-  memoryStub[Historical Memory stub]
-  patternStub[Pattern Analysis stub]
+  orchestrator[TriggerLensOrchestrator]
+  inputNode[input_validation]
+  analysisNode[reflection_analysis]
+  outputNode[output_validation]
+  recNode[recommendation_generation]
+  finalSafety[final_safety_validation]
+  store[InMemoryCheckInStore]
+  record[OrchestratorResult and RunRecord]
 
   payload --> orchestrator
   orchestrator --> inputNode
-  inputNode -->|valid| analysisNode
-  inputNode -->|invalid| record
-  analysisNode --> outputNode
-  outputNode -->|complete| store
-  outputNode --> record
-  memoryStub -.->|not called in Phase 1| orchestrator
-  patternStub -.->|not called in Phase 1| orchestrator
+  inputNode -->|validated| analysisNode
+  inputNode -->|invalid_input| record
+  analysisNode -->|analyzed| outputNode
+  analysisNode -->|analysis_failed| record
+  outputNode -->|sufficient or insufficient_evidence| recNode
+  outputNode -->|recommendations_disabled or unsafe| record
+  recNode -->|recommendations_generated| finalSafety
+  recNode -->|recommendation_failed| record
+  finalSafety -->|complete| store
+  finalSafety -->|invalid_recommendations| record
+  store --> record
 ```
 
 ## Components
 
-### 1. TriggerLens Orchestrator
+### 1. Orchestrator (`src/triggerlens/agents/orchestrator.py`)
 
-`src/triggerlens/agents/orchestrator.py`
+`TriggerLensOrchestrator.run(raw_input, *, run_id=None)` initializes `TriggerLensState` with a unique `run_id`, measures total execution time (`total_execution_ms`), invokes the compiled LangGraph workflow, persists completed runs (`status == "complete"`) to `InMemoryCheckInStore` using `run_id` idempotency, and returns `OrchestratorResult` containing `RunRecord`, `execution_trace`, and `error_metadata`.
 
-The orchestrator is the only entry point. It builds the typed graph state, invokes the compiled graph, stores a successful result, and returns `OrchestratorResult`. It does not route between multiple agents.
+### 2. Input Validation (`src/triggerlens/schemas/checkin.py`, `input_validation` node)
 
-### 2. Reflection Analysis
+`CheckInInput` (`extra="forbid"`) validates:
 
-`src/triggerlens/services/reflection_analysis.py`
+- `reflection`: required non-blank string (`1..5000` chars)
+- `stress_level`: optional integer (`1..10`)
+- `lifestyle`: optional `sleep_hours` (`0..24`), `screen_time_hours` (`0..24`), `screen_usage_timing` (normalized string up to 200 chars), and `workload` (`low`, `moderate`, `high`)
+- `preferences`: optional `preferred_categories`, `excluded_categories`, `available_minutes` (`1..240`), and `notes`
 
-`analyze_reflection` reads the validated text and lifestyle fields. It looks for a fixed set of phrases such as "overwhelm", "deadline", and "tired", and it applies thresholds for short sleep, high screen time, and high workload. The same function writes themes, an explanation, and practical suggestions.
+### 3. Gemini Client (`src/triggerlens/services/gemini_client.py`)
 
-This is not an AI model. Every result sets `is_mock` to true and `source` to `deterministic_mock`.
+`GeminiClient` wraps `google.genai.Client` using `Settings`:
 
-### 3. Data Validation
+- Reads `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_TIMEOUT_SECONDS` (converted to milliseconds via `HttpOptions`).
+- Provides `generate_text` and `generate_structured` (using `GenerateContentConfig` with `response_mime_type="application/json"` and Pydantic `response_schema`).
+- Normalizes SDK/transport errors into `GeminiConfigurationError`, `GeminiAuthenticationError`, `GeminiTimeoutError`, `GeminiNetworkError`, `GeminiEmptyResponseError`, `GeminiInvalidResponseError`, and `GeminiAPIError`.
+- Redacts the configured API key from raised error messages and never logs the API key or user reflection text.
 
-`src/triggerlens/schemas/checkin.py` and the `input_validation` node.
+### 4. Reflection & Trigger Extraction (`src/triggerlens/services/gemini_reflection_analysis.py`)
 
-`CheckInInput` requires a non-blank reflection of at most 5000 characters. Lifestyle fields are optional:
+- Sends a single-check-in prompt and system instruction forbidding diagnoses, treatment/medication advice, causal claims, confidence invention, and fabricated history.
+- Parses Gemini's response into `GeminiReflectionOutput`, then deterministically merges grounded `user_reported_facts`, `observed_lifestyle_indicators`, `missing_information`, and `contradictory_signals`.
+- Computes `observation_scope` (`single_observation` or `multiple_observations_in_checkin`) and `confidence` (`insufficient`, `limited`, or `moderate`) in Python from actual evidence amount and consistency.
+- Fixes `historical_pattern_available = False`.
+- Deterministic mock mode (`src/triggerlens/services/reflection_analysis.py`) remains available when `LLM_PROVIDER` is unset/`"mock"` or when `ALLOW_MOCK_FALLBACK=true` is explicitly enabled (with `fallback_used=True` and `analysis_error` preserved).
 
-| Field | Rule |
-| --- | --- |
-| `sleep_hours` | number from 0 through 24, or omitted |
-| `screen_time_hours` | number from 0 through 24, or omitted |
-| `workload` | `low`, `moderate`, `high`, or omitted |
+### 5. Personalized Activity Recommendation Engine (`src/triggerlens/services/recommendation_engine.py`, `src/triggerlens/schemas/recommendations.py`)
 
-Unknown fields are rejected. The graph stops on the first invalid payload and does not analyze or store it.
+- Separate service invoked by `recommendation_generation` only after `output_validation` passes (`output_valid=True`) and `enable_recommendations=True`.
+- Generates `RecommendationPlan` with `ActivityRecommendation` items across 7 categories (`sleep_routine`, `screen_time_management`, `relaxation_and_mindfulness`, `physical_activity`, `short_breaks`, `social_connection`, `workload_management`).
+- Enforces `excluded_categories` filtering, adds clarifying questions for insufficient evidence or contradictory signals, attaches `PROFESSIONAL_SUPPORT_GUIDANCE` for severe/persistent distress, and includes future feedback-tracking fields (`recommendation_id`, `user_action_status`, `feedback`, `observed_stress_after_activity`).
 
-### 4. Check-in Storage Tool
+### 6. Safety Validation (`src/triggerlens/safety/validation.py`)
 
-`src/triggerlens/tools/checkin_storage.py`
+- `validate_output_safety(analysis)` enforces `source`/`is_mock` consistency, non-medical phrase checks, exact `DISCLAIMER`, and rejects unsupported historical-pattern or causal claims on Gemini outputs.
+- `validate_recommendations_safety(plan, checkin=..., analysis=...)` runs in `final_safety_validation`, rejecting medical/supplement advice, sleep restriction or extreme exercise, guaranteed stress-reduction claims, excluded-category violations, unsupported historical/causal claims, and missing professional-support guidance under severe distress.
 
-`InMemoryCheckInStore` appends a validated check-in and its analysis to a list on the orchestrator. Data lives only for that process. PostgreSQL is not connected.
+### 7. Graph State, Retry Idempotency & Observability (`src/triggerlens/graph/`, `src/triggerlens/services/observability.py`)
 
-### 5. Historical Memory Retrieval
+- `TriggerLensState` carries `run_id`, JSON-serializable Pydantic `model_dump()` payloads, `trace`, structured `execution_trace` (`NodeTraceEntry`), `error_metadata` (`WorkflowErrorMetadata`), `analysis_source`, `fallback_used`, and `stored`.
+- `reflection_analysis` and `recommendation_generation` guard against duplicate model calls when retried on populated state (`retried=True` in `execution_trace`).
+- `InMemoryCheckInStore.save(..., run_id=...)` deduplicates by `run_id`.
 
-`src/triggerlens/memory/retrieval.py`
+## Intentionally Absent
 
-`HistoricalMemoryRetriever.retrieve` accepts the future query arguments and returns `implemented: false` with an empty record list. It does not open a database or a vector index.
-
-### 6. Pattern Analysis Tool
-
-`src/triggerlens/tools/pattern_analysis.py`
-
-`PatternAnalysisTool.analyze` returns `implemented: false`. Phase 1 does not compare the current check-in with earlier ones, so it cannot describe a personal trend.
-
-### 7. Recommendation Generation
-
-Suggestions are a field on `ReflectionAnalysis`, filled by the mock analyzer. Examples are a longer sleep window, a screen break, or naming the most pressing task. They are lifestyle reflections, not treatment plans.
-
-A later phase can replace the writer of this field without adding another agent. The output schema and safety check stay in front of the caller.
-
-### 8. Safety Validation
-
-`src/triggerlens/safety/validation.py`, called by the `output_validation` node.
-
-The node first parses `ReflectionAnalysis`. It then rejects explanations or suggestions that contain medical-advice language such as diagnosis, prescription, medication, or a treatment plan. The disclaimer must be exactly:
-
-`This is a stress-awareness reflection, not a medical diagnosis or treatment.`
-
-Phase 1 also rejects any analysis whose source is not the deterministic mock.
-
-### 9. Evaluation and Observability
-
-`src/triggerlens/services/observability.py`
-
-Each run produces a `RunRecord` with the final status, whether output passed validation, the node trace, whether the mock analyzer was used, and an error count. That is a trace of the workflow. It is not an accuracy evaluation. No quality claim is made for the mock or for a future model.
-
-Logging level can be set with `LOG_LEVEL`. The sample script configures logging from that setting.
-
-## Graph state
-
-`TriggerLensState` is a `TypedDict`. Nodes return partial updates. Pydantic models are stored as plain dictionaries:
-
-- `raw_input`
-- `validated_input`
-- `analysis`
-- `validation_errors`
-- `output_errors`
-- `output_valid`
-- `status`
-- `trace`
-
-`status` moves through `received`, `validated` or `invalid_input`, `analyzed`, then `complete` or `invalid_output`.
-
-## What is intentionally absent
-
-- React or any other frontend
-- FastAPI or other HTTP endpoints
-- Authentication and user accounts
-- PostgreSQL and pgvector
-- Model-provider SDKs and API keys
-- Trained or fine-tuned models
-- A multi-agent topology
+- Persistent database (Firebase Realtime Database or PostgreSQL)
+- Live historical memory retrieval and cross-check-in pattern analysis (stubs in `memory/retrieval.py` and `tools/pattern_analysis.py`)
+- HTTP API, authentication, frontend UI, and multi-agent routing

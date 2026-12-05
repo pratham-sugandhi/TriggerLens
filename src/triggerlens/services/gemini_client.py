@@ -226,6 +226,12 @@ class GeminiClient:
             raise GeminiAPIError(
                 f"Gemini API request failed (code={exc.code}): {safe_detail}"
             ) from exc
+        except genai_errors.UnknownApiResponseError as exc:
+            safe_detail = _sanitize_message(str(exc), self._api_key)
+            logger.warning("Gemini returned an unreadable API response (model=%s)", self.model)
+            raise GeminiInvalidResponseError(
+                f"Gemini returned an unreadable API response: {safe_detail}"
+            ) from exc
         except _TIMEOUT_ERRORS as exc:
             safe_detail = _sanitize_message(str(exc), self._api_key)
             logger.warning(
@@ -246,7 +252,10 @@ class GeminiClient:
 
     def generate_text(self, prompt: str) -> str:
         """Send a text prompt to Gemini and return the non-empty response text."""
-        response = self._call_generate_content(prompt=prompt)
+        config = genai_types.GenerateContentConfig(
+            http_options=genai_types.HttpOptions(timeout=self._timeout_ms),
+        )
+        response = self._call_generate_content(prompt=prompt, config=config)
         if response is None:
             raise GeminiEmptyResponseError("Gemini returned no response object.")
 

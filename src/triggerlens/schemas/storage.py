@@ -12,6 +12,7 @@ class StoredCheckIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    run_id: str | None = None
     checkin: CheckInInput
     analysis: ReflectionAnalysis
     recommendation_plan: RecommendationPlan | None = None

@@ -81,10 +81,10 @@ def test_generate_text_and_check_connectivity_return_stripped_text() -> None:
     result = client.check_connectivity()
 
     assert result == "OK"
-    sdk_client.models.generate_content.assert_called_once_with(
-        model=DEFAULT_GEMINI_MODEL,
-        contents="Reply with OK.",
-    )
+    call_kwargs = sdk_client.models.generate_content.call_args.kwargs
+    assert call_kwargs["model"] == DEFAULT_GEMINI_MODEL
+    assert call_kwargs["contents"] == "Reply with OK."
+    assert call_kwargs["config"].http_options.timeout == 30000
 
 
 def test_generate_text_rejects_blank_prompt() -> None:

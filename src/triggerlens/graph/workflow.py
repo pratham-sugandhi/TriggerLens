@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from triggerlens.config.settings import Settings, get_settings
 from triggerlens.graph.nodes import (
+    final_safety_validation,
     input_validation,
     make_recommendation_node,
     make_reflection_analysis_node,
@@ -30,14 +31,29 @@ def route_after_analysis(state: TriggerLensState) -> str:
 
 
 def make_output_router(*, enable_recommendations: bool) -> Callable[[TriggerLensState], str]:
-    """Route to recommendation generation when output is valid and enabled."""
+    """Route after evidence/trigger validation based on validity and evidence."""
 
     def _route_after_output(state: TriggerLensState) -> str:
-        if state.get("output_valid") and enable_recommendations:
-            return "recommendation_generation"
-        return "end"
+        if not state.get("output_valid"):
+            return "unsafe_or_invalid"
+        if not enable_recommendations:
+            return "recommendations_disabled"
+        analysis = state.get("analysis") or {}
+        if analysis.get("insufficient_evidence"):
+            return "insufficient_evidence"
+        return "sufficient_evidence"
 
     return _route_after_output
+
+
+def route_after_recommendation(state: TriggerLensState) -> str:
+    """Continue to final safety validation only when recommendations were generated."""
+    if (
+        state.get("status") == "recommendations_generated"
+        and state.get("recommendation_plan") is not None
+    ):
+        return "final_safety_validation"
+    return "end"
 
 
 def build_checkin_graph(
@@ -67,6 +83,7 @@ def build_checkin_graph(
         "recommendation_generation",
         make_recommendation_node(settings=resolved_settings, gemini_client=rec_client),
     )
+    builder.add_node("final_safety_validation", final_safety_validation)
     builder.add_edge(START, "input_validation")
     builder.add_conditional_edges(
         "input_validation",
@@ -88,9 +105,19 @@ def build_checkin_graph(
         "output_validation",
         make_output_router(enable_recommendations=recommendations_enabled),
         {
-            "recommendation_generation": "recommendation_generation",
+            "sufficient_evidence": "recommendation_generation",
+            "insufficient_evidence": "recommendation_generation",
+            "recommendations_disabled": END,
+            "unsafe_or_invalid": END,
+        },
+    )
+    builder.add_conditional_edges(
+        "recommendation_generation",
+        route_after_recommendation,
+        {
+            "final_safety_validation": "final_safety_validation",
             "end": END,
         },
     )
-    builder.add_edge("recommendation_generation", END)
+    builder.add_edge("final_safety_validation", END)
     return builder.compile()

@@ -6,6 +6,7 @@ structured run record. It does not call historical memory or pattern analysis;
 those boundaries remain stubs until a later phase.
 """
 
+import time
 from typing import Any
 
 from triggerlens.config.settings import Settings
@@ -45,9 +46,17 @@ class TriggerLensOrchestrator:
         )
         self.store = store if store is not None else InMemoryCheckInStore()
 
-    def run(self, raw_input: dict[str, Any]) -> OrchestratorResult:
+    def run(
+        self,
+        raw_input: dict[str, Any],
+        *,
+        run_id: str | None = None,
+    ) -> OrchestratorResult:
         """Validate, analyze, optionally recommend, and conditionally store one check-in."""
-        final_state = self.graph.invoke(initial_state(raw_input))
+        started = time.perf_counter()
+        final_state = self.graph.invoke(initial_state(raw_input, run_id=run_id))
+        total_execution_ms = round((time.perf_counter() - started) * 1000, 3)
+        resolved_run_id = final_state.get("run_id")
         analysis = None
         recommendation_plan = None
         stored = False
@@ -62,15 +71,22 @@ class TriggerLensOrchestrator:
 
         if (
             final_state.get("status") == "complete"
+            and not final_state.get("stored")
             and analysis is not None
             and final_state.get("validated_input") is not None
         ):
             checkin = CheckInInput.model_validate(final_state["validated_input"])
-            self.store.save(checkin, analysis, recommendation_plan=recommendation_plan)
+            self.store.save(
+                checkin,
+                analysis,
+                recommendation_plan=recommendation_plan,
+                run_id=resolved_run_id,
+            )
             stored = True
 
-        run_record = build_run_record(final_state)
+        run_record = build_run_record(final_state, total_execution_ms=total_execution_ms)
         return OrchestratorResult(
+            run_id=resolved_run_id,
             status=final_state.get("status", "received"),
             output_valid=bool(final_state.get("output_valid")),
             validation_errors=list(final_state.get("validation_errors") or []),
@@ -84,6 +100,9 @@ class TriggerLensOrchestrator:
             recommendation_errors=list(final_state.get("recommendation_errors") or []),
             recommendation_plan=recommendation_plan,
             trace=list(final_state.get("trace") or []),
+            execution_trace=run_record.execution_trace,
+            error_metadata=run_record.error_metadata,
+            total_execution_ms=total_execution_ms,
             stored=stored,
             run_record=run_record,
         )
