@@ -6,6 +6,15 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .env
+.env.*
+!.env.example
+*firebase-adminsdk*.json
+*service-account*.json
+serviceAccountKey.json
+firebase-credentials*.json
+secrets/
+.secrets/
+credentials/
 dist/
 build/
 *.egg-info/

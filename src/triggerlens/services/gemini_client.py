@@ -4,8 +4,11 @@ Provides configuration-driven initialization, structured Pydantic output support
 request timeouts, and normalized error handling around the `google-genai` SDK.
 """
 
+import contextvars
 import importlib
 import logging
+import re
+import time
 from typing import Any, TypeVar
 
 from google import genai
@@ -18,7 +21,27 @@ from triggerlens.config.settings import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 _CONNECTIVITY_PROMPT = "Reply with OK."
+_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_-]{16,}")
+_ACTIVE_RUN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "triggerlens_active_run_id",
+    default=None,
+)
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def get_active_run_id() -> str | None:
+    """Return the active TriggerLens `run_id` correlation ID, if set."""
+    return _ACTIVE_RUN_ID.get()
+
+
+def set_active_run_id(run_id: str | None) -> contextvars.Token[str | None]:
+    """Bind `run_id` into the current execution context for log correlation."""
+    return _ACTIVE_RUN_ID.set(run_id)
+
+
+def reset_active_run_id(token: contextvars.Token[str | None]) -> None:
+    """Restore the previous `run_id` correlation context."""
+    _ACTIVE_RUN_ID.reset(token)
 
 
 class GeminiClientError(Exception):
@@ -51,6 +74,31 @@ class GeminiInvalidResponseError(GeminiClientError):
 
 class GeminiAPIError(GeminiClientError):
     """Raised when Gemini returns a non-auth API error."""
+
+
+class GeminiRateLimitError(GeminiAPIError):
+    """Raised when Gemini returns a rate-limit or quota-exhaustion response."""
+
+
+def _strip_unsupported_schema_fields(node: Any) -> Any:
+    """Recursively remove schema keys rejected by Gemini REST `response_schema`."""
+    if isinstance(node, dict):
+        return {
+            key: _strip_unsupported_schema_fields(value)
+            for key, value in node.items()
+            if key not in {"additional_properties", "additionalProperties"}
+        }
+    if isinstance(node, list):
+        return [_strip_unsupported_schema_fields(item) for item in node]
+    return node
+
+
+def _sanitize_gemini_response_schema(client: Any, response_schema: type[ModelT]) -> dict[str, Any]:
+    """Convert a Pydantic model to a Gemini Schema dict without `additional_properties`."""
+    from google.genai import _transformers
+
+    schema_obj = _transformers.t_schema(client, response_schema)
+    return _strip_unsupported_schema_fields(schema_obj.model_dump(exclude_none=True))
 
 
 def _collect_error_types(
@@ -90,9 +138,10 @@ _NETWORK_ERRORS = _collect_error_types(
 
 def _sanitize_message(message: str, api_key: str) -> str:
     """Ensure the configured API key never appears in raised error text."""
-    if api_key and api_key in message:
-        return message.replace(api_key, "[REDACTED]")
-    return message
+    sanitized = message
+    if api_key and api_key in sanitized:
+        sanitized = sanitized.replace(api_key, "[REDACTED]")
+    return _API_KEY_PATTERN.sub("[REDACTED]", sanitized)
 
 
 def _is_authentication_error(exc: genai_errors.APIError) -> bool:
@@ -121,6 +170,21 @@ def _is_timeout_api_error(exc: genai_errors.APIError) -> bool:
     return exc.code in {408, 504} or exc.status in {"DEADLINE_EXCEEDED"}
 
 
+def _is_rate_limit_api_error(exc: genai_errors.APIError) -> bool:
+    """Return True when an SDK APIError indicates rate limiting or quota exhaustion."""
+    if exc.code == 429 or exc.status == "RESOURCE_EXHAUSTED":
+        return True
+    detail_text = " ".join(
+        str(part) for part in (exc.message or "", exc.details or "") if part
+    ).lower()
+    return any(marker in detail_text for marker in ("rate limit", "too many requests", "quota"))
+
+
+def _is_transient_server_error(exc: genai_errors.APIError) -> bool:
+    """Return True for retryable 5xx server failures."""
+    return exc.code in {500, 502, 503} or exc.status in {"UNAVAILABLE", "INTERNAL"}
+
+
 class GeminiClient:
     """Thin, testable wrapper over `google.genai.Client`."""
 
@@ -131,6 +195,8 @@ class GeminiClient:
         api_key: str | None = None,
         model: str | None = None,
         timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+        retry_backoff_seconds: float | None = None,
         sdk_client: Any | None = None,
     ) -> None:
         resolved_settings = settings if settings is not None else get_settings()
@@ -159,6 +225,27 @@ class GeminiClient:
         self.timeout_seconds = float(resolved_timeout)
         self._timeout_ms = max(1, int(self.timeout_seconds * 1000))
 
+        if max_retries is not None:
+            resolved_retries = max_retries
+        elif "gemini_max_retries" in resolved_settings.model_fields_set or sdk_client is None:
+            resolved_retries = resolved_settings.gemini_max_retries
+        else:
+            resolved_retries = 0
+        if resolved_retries < 0:
+            raise GeminiConfigurationError("GEMINI_MAX_RETRIES must be non-negative.")
+
+        resolved_backoff = (
+            retry_backoff_seconds
+            if retry_backoff_seconds is not None
+            else resolved_settings.gemini_retry_backoff_seconds
+        )
+        if resolved_backoff < 0:
+            raise GeminiConfigurationError("GEMINI_RETRY_BACKOFF_SECONDS must be non-negative.")
+
+        self.max_retries = int(resolved_retries)
+        self.retry_backoff_seconds = float(resolved_backoff)
+
+        self._using_injected_sdk = sdk_client is not None
         if sdk_client is not None:
             self._client = sdk_client
         else:
@@ -179,76 +266,149 @@ class GeminiClient:
         if not prompt or not prompt.strip():
             raise ValueError("prompt must not be empty.")
 
-        logger.debug(
-            "Requesting Gemini completion (model=%s, prompt_chars=%d, timeout_s=%.1f)",
-            self.model,
-            len(prompt),
-            self.timeout_seconds,
-        )
-
+        run_id = get_active_run_id()
         kwargs: dict[str, Any] = {"model": self.model, "contents": prompt}
         if config is not None:
             kwargs["config"] = config
 
-        try:
-            return self._client.models.generate_content(**kwargs)
-        except genai_errors.APIError as exc:
-            safe_detail = _sanitize_message(
-                str(exc.message or exc.status or "Gemini API error"),
-                self._api_key,
+        total_attempts = self.max_retries + 1
+        for attempt in range(1, total_attempts + 1):
+            started = time.perf_counter()
+            logger.debug(
+                "Requesting Gemini completion "
+                "(run_id=%s, model=%s, attempt=%d/%d, prompt_chars=%d, timeout_s=%.1f)",
+                run_id,
+                self.model,
+                attempt,
+                total_attempts,
+                len(prompt),
+                self.timeout_seconds,
             )
-            if _is_authentication_error(exc):
-                logger.warning(
-                    "Gemini authentication failed (model=%s, code=%s)",
+            try:
+                response = self._client.models.generate_content(**kwargs)
+                elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+                logger.debug(
+                    "Gemini completion succeeded (run_id=%s, model=%s, attempt=%d/%d, ms=%.3f)",
+                    run_id,
                     self.model,
-                    exc.code,
+                    attempt,
+                    total_attempts,
+                    elapsed_ms,
                 )
-                raise GeminiAuthenticationError(
-                    f"Gemini authentication failed (code={exc.code}): {safe_detail}"
-                ) from exc
+                return response
+            except genai_errors.APIError as exc:
+                safe_detail = _sanitize_message(
+                    str(exc.message or exc.status or "Gemini API error"),
+                    self._api_key,
+                )
+                if _is_authentication_error(exc):
+                    logger.warning(
+                        "Gemini authentication failed (run_id=%s, model=%s, code=%s)",
+                        run_id,
+                        self.model,
+                        exc.code,
+                    )
+                    raise GeminiAuthenticationError(
+                        f"Gemini authentication failed (code={exc.code}): {safe_detail}"
+                    ) from exc
 
-            if _is_timeout_api_error(exc):
+                if _is_rate_limit_api_error(exc):
+                    logger.warning(
+                        "Gemini rate limit exceeded "
+                        "(run_id=%s, model=%s, code=%s, attempt=%d/%d)",
+                        run_id,
+                        self.model,
+                        exc.code,
+                        attempt,
+                        total_attempts,
+                    )
+                    if attempt < total_attempts:
+                        self._sleep_before_retry(attempt)
+                        continue
+                    raise GeminiRateLimitError(
+                        f"Gemini rate limit exceeded (code={exc.code}): {safe_detail}"
+                    ) from exc
+
+                if _is_timeout_api_error(exc):
+                    logger.warning(
+                        "Gemini request timed out (run_id=%s, model=%s, code=%s, attempt=%d/%d)",
+                        run_id,
+                        self.model,
+                        exc.code,
+                        attempt,
+                        total_attempts,
+                    )
+                    if attempt < total_attempts:
+                        self._sleep_before_retry(attempt)
+                        continue
+                    raise GeminiTimeoutError(
+                        f"Network error: Gemini request timed out after "
+                        f"{self.timeout_seconds:.1f}s (code={exc.code}): {safe_detail}"
+                    ) from exc
+
                 logger.warning(
-                    "Gemini request timed out (model=%s, code=%s)",
+                    "Gemini API request failed (run_id=%s, model=%s, code=%s, attempt=%d/%d)",
+                    run_id,
                     self.model,
                     exc.code,
+                    attempt,
+                    total_attempts,
                 )
+                if _is_transient_server_error(exc) and attempt < total_attempts:
+                    self._sleep_before_retry(attempt)
+                    continue
+                raise GeminiAPIError(
+                    f"Gemini API request failed (code={exc.code}): {safe_detail}"
+                ) from exc
+            except genai_errors.UnknownApiResponseError as exc:
+                safe_detail = _sanitize_message(str(exc), self._api_key)
+                logger.warning(
+                    "Gemini returned an unreadable API response (run_id=%s, model=%s)",
+                    run_id,
+                    self.model,
+                )
+                raise GeminiInvalidResponseError(
+                    f"Gemini returned an unreadable API response: {safe_detail}"
+                ) from exc
+            except _TIMEOUT_ERRORS as exc:
+                safe_detail = _sanitize_message(str(exc), self._api_key)
+                logger.warning(
+                    "Gemini request timed out (run_id=%s, model=%s, attempt=%d/%d): %s",
+                    run_id,
+                    self.model,
+                    attempt,
+                    total_attempts,
+                    type(exc).__name__,
+                )
+                if attempt < total_attempts:
+                    self._sleep_before_retry(attempt)
+                    continue
                 raise GeminiTimeoutError(
                     f"Network error: Gemini request timed out after "
-                    f"{self.timeout_seconds:.1f}s (code={exc.code}): {safe_detail}"
+                    f"{self.timeout_seconds:.1f}s: {safe_detail}"
+                ) from exc
+            except _NETWORK_ERRORS as exc:
+                safe_detail = _sanitize_message(str(exc), self._api_key)
+                logger.warning(
+                    "Gemini network error (run_id=%s, model=%s, attempt=%d/%d): %s",
+                    run_id,
+                    self.model,
+                    attempt,
+                    total_attempts,
+                    type(exc).__name__,
+                )
+                if attempt < total_attempts:
+                    self._sleep_before_retry(attempt)
+                    continue
+                raise GeminiNetworkError(
+                    f"Network error while contacting Gemini: {safe_detail}"
                 ) from exc
 
-            logger.warning(
-                "Gemini API request failed (model=%s, code=%s)",
-                self.model,
-                exc.code,
-            )
-            raise GeminiAPIError(
-                f"Gemini API request failed (code={exc.code}): {safe_detail}"
-            ) from exc
-        except genai_errors.UnknownApiResponseError as exc:
-            safe_detail = _sanitize_message(str(exc), self._api_key)
-            logger.warning("Gemini returned an unreadable API response (model=%s)", self.model)
-            raise GeminiInvalidResponseError(
-                f"Gemini returned an unreadable API response: {safe_detail}"
-            ) from exc
-        except _TIMEOUT_ERRORS as exc:
-            safe_detail = _sanitize_message(str(exc), self._api_key)
-            logger.warning(
-                "Gemini request timed out (model=%s): %s",
-                self.model,
-                type(exc).__name__,
-            )
-            raise GeminiTimeoutError(
-                f"Network error: Gemini request timed out after "
-                f"{self.timeout_seconds:.1f}s: {safe_detail}"
-            ) from exc
-        except _NETWORK_ERRORS as exc:
-            safe_detail = _sanitize_message(str(exc), self._api_key)
-            logger.warning("Gemini network error (model=%s): %s", self.model, type(exc).__name__)
-            raise GeminiNetworkError(
-                f"Network error while contacting Gemini: {safe_detail}"
-            ) from exc
+        raise GeminiNetworkError("Gemini request exhausted retries without a response.")
+
+    def _sleep_before_retry(self, attempt: int) -> None:
+        if self.retry_backoff_seconds > 0:
+            time.sleep(self.retry_backoff_seconds * attempt)
 
     def generate_text(self, prompt: str) -> str:
         """Send a text prompt to Gemini and return the non-empty response text."""
@@ -278,10 +438,15 @@ class GeminiClient:
         temperature: float = 0.2,
     ) -> ModelT:
         """Request structured output validated against `response_schema`."""
+        resolved_schema: Any = (
+            response_schema
+            if self._using_injected_sdk
+            else _sanitize_gemini_response_schema(self._client, response_schema)
+        )
         config = genai_types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
-            response_schema=response_schema,
+            response_schema=resolved_schema,
             temperature=temperature,
             http_options=genai_types.HttpOptions(timeout=self._timeout_ms),
         )

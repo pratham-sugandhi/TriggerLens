@@ -11,8 +11,9 @@ def test_memory_retrieval_is_not_connected() -> None:
     assert "not connected" in result.note
 
 
-def test_pattern_analysis_is_not_implemented() -> None:
+def test_pattern_analysis_is_implemented_and_handles_empty_history() -> None:
     result = PatternAnalysisTool().analyze([])
-    assert result.implemented is False
+    assert result.implemented is True
+    assert result.insufficient_evidence is True
     assert result.patterns == []
-    assert "not implemented" in result.note
+    assert result.trend.direction == "insufficient_data"

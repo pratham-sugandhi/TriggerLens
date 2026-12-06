@@ -20,9 +20,17 @@ RecommendationCategory = Literal[
 UserActionStatus = Literal[
     "pending",
     "accepted",
+    "tried",
     "completed",
     "skipped",
     "dismissed",
+]
+SelectionBasis = Literal[
+    "current_checkin",
+    "detected_pattern",
+    "user_preference",
+    "pattern_and_preference",
+    "general_wellbeing",
 ]
 
 
@@ -90,6 +98,7 @@ class GeminiRecommendationOutput(BaseModel):
     recommendations: list[GeminiRecommendationItem] = Field(default_factory=list)
     clarifying_questions: list[str] = Field(default_factory=list)
     personalization_summary: str = Field(min_length=1)
+    pattern_summary: str | None = None
     include_professional_support_guidance: bool = False
 
     @field_validator("clarifying_questions")
@@ -101,6 +110,14 @@ class GeminiRecommendationOutput(BaseModel):
     @classmethod
     def validate_summary(cls, value: str) -> str:
         return _strip_non_empty(value, "personalization_summary")
+
+    @field_validator("pattern_summary")
+    @classmethod
+    def normalize_pattern_summary(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class ActivityRecommendation(BaseModel):
@@ -120,6 +137,10 @@ class ActivityRecommendation(BaseModel):
     user_action_status: UserActionStatus = "pending"
     feedback: str | None = None
     observed_stress_after_activity: int | None = Field(default=None, ge=1, le=10)
+    selection_basis: SelectionBasis | None = None
+    limitation_note: str | None = None
+    ranking_score: float | None = None
+    ranking_factors: list[str] = Field(default_factory=list)
 
     @field_validator(
         "recommendation_id",
@@ -138,7 +159,7 @@ class ActivityRecommendation(BaseModel):
     def validate_supporting_evidence(cls, values: list[str]) -> list[str]:
         return _strip_list_items(values)
 
-    @field_validator("alternative_activity", "feedback")
+    @field_validator("alternative_activity", "feedback", "limitation_note")
     @classmethod
     def normalize_optional_strings(cls, value: str | None) -> str | None:
         if value is None:
@@ -155,6 +176,7 @@ class RecommendationPlan(BaseModel):
     recommendations: list[ActivityRecommendation] = Field(default_factory=list)
     clarifying_questions: list[str] = Field(default_factory=list)
     personalization_summary: str = Field(min_length=1)
+    pattern_summary: str | None = None
     professional_support_guidance: str | None = None
     based_on_insufficient_evidence: bool = False
     disclaimer: str = Field(default=DISCLAIMER, min_length=1)

@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from triggerlens.schemas.analysis import DISCLAIMER, ReflectionAnalysis
 from triggerlens.schemas.checkin import CheckInInput
+from triggerlens.schemas.memory import HistoricalContext
+from triggerlens.schemas.patterns import PatternAnalysisResult
 from triggerlens.schemas.recommendations import RecommendationPlan
 
 # Matched against explanation, suggestions, and extracted indicators.
@@ -42,6 +44,10 @@ _RECOMMENDATION_BANNED_PHRASES = (
     "eliminates stress",
     "will cure",
     "100% effective",
+    "treats stress",
+    "proven to work",
+    "proven to reduce stress",
+    "worked because stress",
 )
 
 _SEVERE_DISTRESS_MARKERS = (
@@ -159,6 +165,8 @@ def validate_recommendations_safety(
     *,
     checkin: CheckInInput | None = None,
     analysis: ReflectionAnalysis | None = None,
+    pattern_analysis: PatternAnalysisResult | None = None,
+    historical_context: HistoricalContext | None = None,
 ) -> SafetyReport:
     """Validate safety, non-clinical bounds, and preference compliance for recommendations."""
     errors: list[str] = []
@@ -176,6 +184,7 @@ def validate_recommendations_safety(
 
     text_chunks = [
         plan.personalization_summary,
+        plan.pattern_summary or "",
         *plan.clarifying_questions,
     ]
     for item in plan.recommendations:
@@ -188,6 +197,7 @@ def validate_recommendations_safety(
                 item.duration_or_frequency,
                 item.expected_observation,
                 item.alternative_activity or "",
+                item.limitation_note or "",
             ]
         )
 
@@ -196,12 +206,34 @@ def validate_recommendations_safety(
         if phrase in scanned:
             errors.append(f"Recommendation safety check failed: found '{phrase}'.")
 
-    for pattern in _HISTORICAL_CLAIM_PATTERNS:
-        if pattern.search(scanned):
+    has_verified_patterns = (
+        pattern_analysis is not None
+        and pattern_analysis.implemented
+        and pattern_analysis.total_checkins_analyzed >= 2
+    )
+    has_verified_history = has_verified_patterns or (
+        historical_context is not None and historical_context.availability.context_available
+    )
+    if not has_verified_history:
+        for pattern in _HISTORICAL_CLAIM_PATTERNS:
+            if pattern.search(scanned):
+                errors.append(
+                    "Recommendation safety check failed: unsupported historical claim."
+                )
+                break
+    elif pattern_analysis is None or not pattern_analysis.patterns:
+        without_negated_disclaimers = re.sub(
+            r"\b(?:cannot|can't|unable to|insufficient to|does not|do not|no|not|without)"
+            r"(?:\s+(?:identify|establish|confirm|prove|detect|claim|support|show))?"
+            r"(?:\s+a)?\s+(?:recurring|repeated)\s+(?:pattern|trend)s?\b",
+            "",
+            scanned,
+        )
+        if re.search(r"\b(recurring|repeated)\s+(pattern|trend)s?\b", without_negated_disclaimers):
             errors.append(
-                "Recommendation safety check failed: unsupported historical claim."
+                "Recommendation safety check failed: claimed a recurring pattern "
+                "without supporting detected patterns."
             )
-            break
 
     for pattern in _CAUSAL_CLAIM_PATTERNS:
         if pattern.search(scanned):

@@ -20,10 +20,13 @@ from triggerlens.graph.state import (
     TriggerLensState,
     append_execution_trace,
     append_trace,
+    get_historical_context,
+    get_pattern_analysis,
     get_recommendation_plan,
     get_reflection_analysis,
     get_validated_checkin,
 )
+from triggerlens.memory.retrieval import HistoricalMemoryRetriever
 from triggerlens.safety.validation import (
     validate_output_safety,
     validate_recommendations_safety,
@@ -40,6 +43,8 @@ from triggerlens.services.recommendation_engine import (
     generate_recommendations,
 )
 from triggerlens.services.reflection_analysis import analyze_reflection
+from triggerlens.storage.errors import StorageError
+from triggerlens.tools.pattern_analysis import PatternAnalysisTool
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +92,152 @@ def input_validation(state: TriggerLensState) -> dict[str, Any]:
             outcome="succeeded",
         ),
     }
+
+
+def historical_memory_retrieval(
+    state: TriggerLensState,
+    *,
+    settings: Settings | None = None,
+    memory_retriever: HistoricalMemoryRetriever | None = None,
+) -> dict[str, Any]:
+    """Retrieve bounded, user-scoped historical context before reflection analysis."""
+    trace = append_trace(state, "historical_memory_retrieval")
+
+    # Idempotent retry guard: reuse already retrieved historical context in state.
+    if state.get("historical_context") is not None and state.get("status") in {
+        "memory_retrieved",
+        "analyzed",
+        "recommendations_generated",
+        "complete",
+    }:
+        existing = get_historical_context(state)
+        return {
+            "historical_context": (
+                existing.model_dump() if existing is not None else state["historical_context"]
+            ),
+            "memory_error": None,
+            "status": "memory_retrieved",
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="historical_memory_retrieval",
+                status="memory_retrieved",
+                outcome="skipped",
+                retried=True,
+            ),
+        }
+
+    checkin = get_validated_checkin(state)
+    if checkin is None:
+        err = "Validated check-in missing in workflow state."
+        return {
+            "historical_context": None,
+            "memory_error": err,
+            "status": "storage_failed",
+            "error_metadata": _error_metadata(
+                "historical_memory_retrieval",
+                "PreconditionError",
+                err,
+            ),
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="historical_memory_retrieval",
+                status="storage_failed",
+                outcome="failed",
+                error_type="PreconditionError",
+                error=err,
+            ),
+        }
+
+    resolved_settings = settings if settings is not None else get_settings()
+    retriever = (
+        memory_retriever
+        if memory_retriever is not None
+        else HistoricalMemoryRetriever(settings=resolved_settings)
+    )
+    user_id = state.get("user_id") or ""
+    if not user_id:
+        err = "user_id is required for historical memory retrieval."
+        return {
+            "historical_context": None,
+            "memory_error": err,
+            "status": "storage_failed",
+            "error_metadata": _error_metadata(
+                "historical_memory_retrieval",
+                "PreconditionError",
+                err,
+            ),
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="historical_memory_retrieval",
+                status="storage_failed",
+                outcome="failed",
+                error_type="PreconditionError",
+                error=err,
+            ),
+        }
+
+    try:
+        context = retriever.retrieve_context(
+            user_id=user_id,
+            window_days=resolved_settings.history_window_days,
+            limit=resolved_settings.history_retrieval_limit,
+        )
+    except (StorageError, ValueError) as exc:
+        error_type = type(exc).__name__
+        error_message = str(exc)
+        logger.warning("Historical memory retrieval failed (%s)", error_type)
+        return {
+            "historical_context": None,
+            "memory_error": error_message,
+            "status": "storage_failed",
+            "error_metadata": _error_metadata(
+                "historical_memory_retrieval",
+                error_type,
+                error_message,
+            ),
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="historical_memory_retrieval",
+                status="storage_failed",
+                outcome="failed",
+                error_type=error_type,
+                error=error_message,
+            ),
+        }
+
+    return {
+        "historical_context": context.model_dump(),
+        "memory_error": None,
+        "status": "memory_retrieved",
+        "trace": trace,
+        "execution_trace": append_execution_trace(
+            state,
+            node="historical_memory_retrieval",
+            status="memory_retrieved",
+            outcome="succeeded",
+        ),
+    }
+
+
+def make_historical_memory_node(
+    *,
+    settings: Settings | None = None,
+    memory_retriever: HistoricalMemoryRetriever | None = None,
+) -> Callable[[TriggerLensState], dict[str, Any]]:
+    """Build a historical-memory retrieval node bound to optional settings/retriever."""
+
+    def _node(state: TriggerLensState) -> dict[str, Any]:
+        return historical_memory_retrieval(
+            state,
+            settings=settings,
+            memory_retriever=memory_retriever,
+        )
+
+    return _node
 
 
 def reflection_analysis(
@@ -166,11 +317,13 @@ def reflection_analysis(
             ),
         }
 
+    historical_context = get_historical_context(state)
     try:
         analysis = analyze_reflection_with_gemini(
             checkin,
             client=gemini_client,
             settings=resolved_settings,
+            historical_context=historical_context,
         )
         return {
             "analysis": analysis.model_dump(),
@@ -335,6 +488,113 @@ def output_validation(state: TriggerLensState) -> dict[str, Any]:
     }
 
 
+def pattern_analysis(
+    state: TriggerLensState,
+    *,
+    pattern_tool: PatternAnalysisTool | None = None,
+    final_step: bool = False,
+) -> dict[str, Any]:
+    """Run deterministic pattern & trend analysis on retrieved historical context."""
+    trace = append_trace(state, "pattern_analysis")
+    resolved_status = "complete" if final_step else "patterns_analyzed"
+
+    if not state.get("output_valid") or state.get("analysis") is None:
+        err = "Pattern analysis cannot run before successful reflection validation."
+        return {
+            "pattern_analysis": None,
+            "status": "analysis_failed",
+            "error_metadata": _error_metadata("pattern_analysis", "PreconditionError", err),
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="pattern_analysis",
+                status="analysis_failed",
+                outcome="failed",
+                error_type="PreconditionError",
+                error=err,
+            ),
+        }
+
+    # Idempotent retry guard: reuse an already computed pattern analysis in state.
+    if state.get("pattern_analysis") is not None and state.get("status") in {
+        "patterns_analyzed",
+        "recommendations_generated",
+        "complete",
+    }:
+        existing = get_pattern_analysis(state)
+        return {
+            "pattern_analysis": (
+                existing.model_dump() if existing is not None else state["pattern_analysis"]
+            ),
+            "status": resolved_status,
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="pattern_analysis",
+                status=resolved_status,
+                outcome="skipped",
+                retried=True,
+            ),
+        }
+
+    tool = pattern_tool if pattern_tool is not None else PatternAnalysisTool()
+    historical_context = get_historical_context(state)
+    user_id = state.get("user_id")
+    try:
+        if historical_context is None:
+            result = tool.analyze([], user_id=user_id)
+        else:
+            result = tool.analyze(historical_context, user_id=user_id)
+    except ValueError as exc:
+        err = str(exc)
+        error_type = type(exc).__name__
+        logger.warning("Pattern analysis validation failed (%s)", error_type)
+        return {
+            "pattern_analysis": None,
+            "status": "storage_failed",
+            "memory_error": err,
+            "error_metadata": _error_metadata("pattern_analysis", error_type, err),
+            "trace": trace,
+            "execution_trace": append_execution_trace(
+                state,
+                node="pattern_analysis",
+                status="storage_failed",
+                outcome="failed",
+                error_type=error_type,
+                error=err,
+            ),
+        }
+
+    return {
+        "pattern_analysis": result.model_dump(),
+        "status": resolved_status,
+        "trace": trace,
+        "execution_trace": append_execution_trace(
+            state,
+            node="pattern_analysis",
+            status=resolved_status,
+            outcome="succeeded",
+        ),
+    }
+
+
+def make_pattern_analysis_node(
+    *,
+    pattern_tool: PatternAnalysisTool | None = None,
+    final_step: bool = False,
+) -> Callable[[TriggerLensState], dict[str, Any]]:
+    """Build a deterministic pattern-analysis graph node."""
+
+    def _node(state: TriggerLensState) -> dict[str, Any]:
+        return pattern_analysis(
+            state,
+            pattern_tool=pattern_tool,
+            final_step=final_step,
+        )
+
+    return _node
+
+
 def recommendation_generation(
     state: TriggerLensState,
     *,
@@ -421,6 +681,8 @@ def recommendation_generation(
     resolved_settings = settings if settings is not None else get_settings()
     provider = (resolved_settings.llm_provider or "").strip().lower()
     use_gemini = gemini_client is not None or provider == "gemini"
+    historical_context = get_historical_context(state)
+    current_patterns = get_pattern_analysis(state)
 
     try:
         if use_gemini:
@@ -429,9 +691,16 @@ def recommendation_generation(
                 analysis,
                 client=gemini_client,
                 settings=resolved_settings,
+                historical_context=historical_context,
+                pattern_analysis=current_patterns,
             )
         else:
-            plan = generate_mock_recommendations(checkin, analysis)
+            plan = generate_mock_recommendations(
+                checkin,
+                analysis,
+                pattern_analysis=current_patterns,
+                historical_context=historical_context,
+            )
     except GeminiClientError as exc:
         error_message = str(exc)
         error_type = type(exc).__name__
@@ -538,7 +807,13 @@ def final_safety_validation(state: TriggerLensState) -> dict[str, Any]:
         }
 
     analysis_safety = validate_output_safety(analysis)
-    rec_safety = validate_recommendations_safety(plan, checkin=checkin, analysis=analysis)
+    rec_safety = validate_recommendations_safety(
+        plan,
+        checkin=checkin,
+        analysis=analysis,
+        pattern_analysis=get_pattern_analysis(state),
+        historical_context=get_historical_context(state),
+    )
     all_errors = [*analysis_safety.errors, *rec_safety.errors]
     if all_errors:
         error_text = "; ".join(all_errors)
